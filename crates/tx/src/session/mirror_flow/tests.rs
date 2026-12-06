@@ -155,6 +155,56 @@ async fn mirroring_flow_follows_doubletake_request_order() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// UxPlay-style receiver: legacy pairing left the control channel in plaintext and FairPlay
+// produced the stream key, which travels wrapped in the session SETUP.
+#[tokio::test]
+async fn legacy_fairplay_receiver_gets_ekey_in_the_session_setup_and_no_hap_keys() {
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_port = data_listener.local_addr().unwrap().port();
+    let log: Arc<StdMutex<Vec<Entry>>> = Arc::default();
+    let addr = fake_receiver(Arc::clone(&log), data_port).await;
+    let dir = std::env::temp_dir().join(format!("rustplay-tx-test-{}", rand::random::<u32>()));
+    let mut info = fixtures::legacy_receiver();
+    info.features |= 1 << 7 | 1 << 28;
+    let mut session = Session {
+        conn: Arc::new(Mutex::new(RtspConn::connect(addr).await.unwrap())),
+        info,
+        identity: Identity::load_or_create_in(&dir).unwrap(),
+        peer: addr,
+        name: "PC".into(),
+        encrypted: false,
+        secret: None,
+        fairplay: Some(crate::pairing::FairPlayKeys { ekey: [1u8; 72], eiv: [2u8; 16], audio_key: [3u8; 16] }),
+        session_uuid: "X".into(),
+        audio_uri: None,
+    };
+    let options = MirrorOptions { monitor: 0, fps: 30, bitrate: 8_000_000, audio: false, ..MirrorOptions::default() };
+    let handle = start_with(&mut session, options, inert_spawn).await.unwrap();
+    let (accepted, _) = data_listener.accept().await.unwrap();
+    drop(accepted);
+    handle.stop().await.unwrap();
+
+    let log = log.lock().unwrap();
+    let methods: Vec<&str> = log.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(&methods[..4], ["SETUP", "SETUP", "SETUP", "RECORD"]);
+
+    let control = plist_of(&log[0].3);
+    assert_eq!(control["ekey"].as_data(), Some(&[1u8; 72][..]));
+    assert_eq!(control["eiv"].as_data(), Some(&[2u8; 16][..]));
+    assert_eq!(control["et"].as_unsigned_integer(), Some(32));
+    assert_eq!(control["sourceVersion"].as_string(), Some(setup::LEGACY_SOURCE_VERSION));
+    assert_eq!(control["timingProtocol"].as_string(), Some("NTP"));
+    let audio = plist_of(&log[1].3);
+    let audio_stream = audio["streams"].as_array().unwrap()[0].as_dictionary().unwrap();
+    assert!(!audio_stream.contains_key("shk"), "legacy audio uses the FairPlay key");
+    let video = plist_of(&log[2].3);
+    let video_stream = video["streams"].as_array().unwrap()[0].as_dictionary().unwrap();
+    assert_eq!(video_stream["type"].as_unsigned_integer(), Some(110));
+    assert!(video_stream["streamConnectionID"].as_unsigned_integer().is_some());
+    assert!(!video_stream.contains_key("shk") && !video_stream.contains_key("shiv"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn screen_audio_latency_defaults_to_the_ios_lead_and_can_be_overridden() {
     assert_eq!(audio_latency_samples(None), 7497);

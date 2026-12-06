@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use rustplay_core::crypto::stream::MirrorEncryptor;
 use rustplay_core::{Error, Result};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -384,6 +385,22 @@ impl FrameCipher {
     }
 }
 
+// How the payload of each video packet is protected: ChaCha20-Poly1305 with a trailing tag (HAP
+// receivers) or the legacy AES-128-CTR keystream of FairPlay receivers such as UxPlay (no tag).
+pub enum FrameProtection {
+    ChaCha(FrameCipher),
+    AesCtr(MirrorEncryptor),
+}
+
+impl FrameProtection {
+    fn tag_len(&self) -> usize {
+        match self {
+            Self::ChaCha(_) => TAG_LEN,
+            Self::AesCtr(_) => 0,
+        }
+    }
+}
+
 pub struct Unit {
     pub buf: Vec<u8>,
     pub capture: Instant,
@@ -399,7 +416,7 @@ pub struct Sent {
 
 pub struct DataSender<W> {
     writer: W,
-    cipher: Option<FrameCipher>,
+    cipher: Option<FrameProtection>,
     bias: Duration,
     last_timestamp: u64,
     codec_scratch: Vec<u8>,
@@ -407,6 +424,10 @@ pub struct DataSender<W> {
 
 impl<W: AsyncWrite + Unpin> DataSender<W> {
     pub fn new(writer: W, cipher: Option<FrameCipher>, bias: Duration) -> Self {
+        Self::with_protection(writer, cipher.map(FrameProtection::ChaCha), bias)
+    }
+
+    pub fn with_protection(writer: W, cipher: Option<FrameProtection>, bias: Duration) -> Self {
         Self { writer, cipher, bias, last_timestamp: 0, codec_scratch: Vec::with_capacity(512) }
     }
 
@@ -441,12 +462,16 @@ impl<W: AsyncWrite + Unpin> DataSender<W> {
             result?;
         }
         let payload_len = unit.buf.len() - HEADER_LEN;
-        let sealed_len = payload_len + if self.cipher.is_some() { TAG_LEN } else { 0 };
+        let sealed_len = payload_len + self.cipher.as_ref().map_or(0, FrameProtection::tag_len);
         let (header, payload) = unit.buf.split_at_mut(HEADER_LEN);
         video_header(header, sealed_len, unit.keyframe, timestamp);
-        if let Some(cipher) = &mut self.cipher {
-            let tag = cipher.seal(header, payload)?;
-            unit.buf.extend_from_slice(&tag);
+        match &mut self.cipher {
+            Some(FrameProtection::ChaCha(cipher)) => {
+                let tag = cipher.seal(header, payload)?;
+                unit.buf.extend_from_slice(&tag);
+            }
+            Some(FrameProtection::AesCtr(cipher)) => cipher.encrypt_in_place(payload),
+            None => {}
         }
         self.write(&unit.buf).await?;
         bytes += unit.buf.len();
@@ -687,6 +712,58 @@ mod tests {
         let mut heartbeat = vec![0u8; HEADER_LEN];
         reader.read_exact(&mut heartbeat).await.unwrap();
         assert_eq!((heartbeat[4], heartbeat[6]), (2, 0x1E));
+    }
+
+    // Legacy (FairPlay) receivers such as UxPlay: AES-128-CTR over the payload, no tag, and one
+    // keystream running across frames. Checked against the receiver's own decryptor.
+    #[tokio::test]
+    async fn legacy_sender_encrypts_frames_with_one_continuous_ctr_stream() {
+        use rustplay_core::crypto::stream::{MirrorEncryptor, mirror_key_from_audio_key};
+        let key = mirror_key_from_audio_key(&[7u8; 16], 1_234_567_890);
+        let (writer, mut reader) = tokio::io::duplex(1 << 16);
+        let mut sender = DataSender::with_protection(
+            writer,
+            Some(FrameProtection::AesCtr(MirrorEncryptor::new(&key))),
+            Duration::from_millis(75),
+        );
+        let frames: [Vec<u8>; 2] = [
+            (0..37u8).collect(),
+            (0..53u8).map(|b| b.wrapping_mul(3)).collect(),
+        ];
+        // UxPlay's mirror_buffer: AES-128-CTR, big-endian 128-bit counter starting at the IV.
+        let cipher = <aes::Aes128 as aes::cipher::KeyInit>::new(&aes::cipher::Array::from(key.key));
+        let mut counter = u128::from_be_bytes(key.iv);
+        let mut keystream: Vec<u8> = Vec::new();
+        for (i, plain) in frames.iter().enumerate() {
+            let mut buf = vec![0u8; HEADER_LEN];
+            buf.extend_from_slice(plain);
+            let codec = (i == 0).then(|| CodecConfig { avcc: vec![1; 12], width: 640, height: 360 });
+            let mut unit = Unit { buf, capture: Instant::now(), keyframe: i == 0, codec };
+            let sent = sender.send_unit(&mut unit).await.unwrap();
+            let codec_len = if i == 0 { HEADER_LEN + 12 } else { 0 };
+            assert_eq!(sent.bytes, codec_len + HEADER_LEN + plain.len(), "no tag in legacy mode");
+            if i == 0 {
+                let mut codec = vec![0u8; HEADER_LEN + 12];
+                reader.read_exact(&mut codec).await.unwrap();
+                assert_eq!(&codec[HEADER_LEN..], &[1u8; 12], "codec packets stay in the clear");
+            }
+            let mut frame = vec![0u8; HEADER_LEN + plain.len()];
+            reader.read_exact(&mut frame).await.unwrap();
+            assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize, plain.len());
+            assert_eq!(frame[4], 0);
+            let payload = &mut frame[HEADER_LEN..];
+            assert_ne!(&payload[..], &plain[..]);
+            while keystream.len() < payload.len() {
+                let mut block = aes::cipher::Array::from(counter.to_be_bytes());
+                aes::cipher::BlockCipherEncrypt::encrypt_block(&cipher, &mut block);
+                keystream.extend_from_slice(&block);
+                counter = counter.wrapping_add(1);
+            }
+            for (byte, k) in payload.iter_mut().zip(keystream.drain(..plain.len())) {
+                *byte ^= k;
+            }
+            assert_eq!(&payload[..], &plain[..]);
+        }
     }
 
     #[tokio::test]

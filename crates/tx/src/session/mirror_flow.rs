@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustplay_core::crypto::stream::{control_keys_from, data_stream_key};
+use rustplay_core::crypto::stream::{MirrorEncryptor, control_keys_from, data_stream_key, mirror_key_from_audio_key};
 use rustplay_core::rtsp::Response;
 use rustplay_core::{Error, Result};
 use plist::{Dictionary, Value};
@@ -19,10 +19,10 @@ use crate::event::EventChannel;
 use crate::info::{self, ReceiverInfo};
 use crate::mirror::{AudioLaunch, MirrorParams, MirrorPipeline};
 use crate::mirror_setup::{self, MirrorReply, MirrorSetup, StreamPorts};
-use crate::rtp::PacketBuilder;
+use crate::rtp::{AesCbcProtection, PacketBuilder, Protector};
 use crate::seal::ChaChaProtection;
 use crate::setup::{self, Layout};
-use crate::video::{DataSender, FrameCipher};
+use crate::video::{DataSender, FrameCipher, FrameProtection};
 use crate::video_thread::{Shared, VideoParams, VideoThread};
 
 pub const VIDEO_LATENCY: Duration = Duration::from_millis(75);
@@ -42,13 +42,35 @@ struct Built {
     events: Option<EventChannel>,
 }
 
+// How the mirror session is keyed. Modern (HAP) receivers derive everything from the pairing
+// secret over an encrypted control channel; legacy receivers (UxPlay, older Apple TVs) take the
+// FairPlay-wrapped AES key in the session SETUP and keep the control channel in plaintext.
+#[derive(Clone)]
+enum Security {
+    Modern { secret: Vec<u8> },
+    Legacy { ekey: [u8; 72], eiv: [u8; 16], audio_key: [u8; 16] },
+}
+
+impl Security {
+    fn fairplay_root(&self) -> mirror_setup::FairPlayRoot<'_> {
+        match self {
+            Self::Modern { .. } => None,
+            Self::Legacy { ekey, eiv, .. } => Some((&ekey[..], &eiv[..])),
+        }
+    }
+
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy { .. })
+    }
+}
+
 struct Plan<'a> {
     options: MirrorOptions,
     peer: SocketAddr,
     setup: MirrorSetup<'a>,
     audio_uri: String,
     session_uuid: String,
-    secret: Vec<u8>,
+    security: Security,
     conn_arc: Arc<tokio::sync::Mutex<RtspConn>>,
     spawn: VideoSpawn,
     info: ReceiverInfo,
@@ -73,13 +95,22 @@ async fn start_with(session: &mut Session, options: MirrorOptions, spawn: VideoS
             "el receptor solo admite AAC-ELD para el audio de la pantalla, que no está soportado",
         ));
     }
-    let secret = match (&session.secret, session.encrypted) {
-        (Some(secret), true) => secret.clone(),
+    let security = match (&session.secret, session.encrypted, &session.fairplay) {
+        (Some(secret), true, _) => Security::Modern { secret: secret.clone() },
+        (_, false, Some(fp)) => {
+            tracing::info!("El receptor usa el cifrado heredado (FairPlay); duplicación en modo heredado");
+            Security::Legacy { ekey: fp.ekey, eiv: fp.eiv, audio_key: fp.audio_key }
+        }
         _ => {
             return Err(Error::protocol(
-                "el receptor usa el cifrado heredado (FairPlay), que todavía no está soportado al duplicar la pantalla",
+                "el receptor no ofrece un cifrado compatible para duplicar la pantalla",
             ));
         }
+    };
+    let source_version = if security.is_legacy() {
+        setup::LEGACY_SOURCE_VERSION
+    } else {
+        setup::MODERN_SOURCE_VERSION
     };
     let audio_id = rand::random::<u64>() >> 1;
     let device_id = session.identity.device_id_string();
@@ -90,13 +121,13 @@ async fn start_with(session: &mut Session, options: MirrorOptions, spawn: VideoS
         setup: MirrorSetup {
             device_id: &device_id,
             session_uuid: &session_uuid,
-            source_version: setup::MODERN_SOURCE_VERSION,
+            source_version,
             timing_port: 0,
             name: &session.name,
         },
         audio_uri: format!("rtsp://{}:{}/{audio_id}", session.peer.ip(), session.peer.port()),
         session_uuid: session_uuid.clone(),
-        secret,
+        security,
         conn_arc: Arc::clone(&session.conn),
         spawn,
         info: session.info.clone(),
@@ -189,10 +220,14 @@ impl Progress {
         if reply.timing_port > 0 {
             self.timing.probe(SocketAddr::new(plan.peer.ip(), reply.timing_port));
         }
+        // Legacy receivers have no encrypted event channel; their eventPort is not for us.
+        let Security::Modern { secret } = &plan.security else {
+            return;
+        };
         if self.events.is_none() && reply.event_port > 0 && self.event_port_tried != reply.event_port {
             self.event_port_tried = reply.event_port;
             let target = SocketAddr::new(plan.peer.ip(), reply.event_port);
-            match EventChannel::connect(target, Some(plan.secret.as_slice())).await {
+            match EventChannel::connect(target, Some(secret.as_slice())).await {
                 Ok(channel) => self.events = Some(channel),
                 Err(e) => tracing::warn!("no se pudo conectar el canal de eventos del receptor: {e}"),
             }
@@ -274,7 +309,12 @@ async fn run(mut plan: Plan<'_>, audio_id: u64, conn: &mut RtspConn, accepted: &
     };
 
     tracing::info!("SETUP de la sesión de duplicación…");
-    let control = setup_request(conn, &plan.audio_uri, mirror_setup::control_plist(&plan.setup, None)).await?;
+    let control = setup_request(
+        conn,
+        &plan.audio_uri,
+        mirror_setup::control_plist(&plan.setup, plan.security.fairplay_root()),
+    )
+    .await?;
     let mut session_first = true;
     if control.status == 200 {
         *accepted = true;
@@ -318,13 +358,14 @@ async fn run(mut plan: Plan<'_>, audio_id: u64, conn: &mut RtspConn, accepted: &
     } else {
         Layout::ControlPort
     };
+    // Legacy receivers decrypt the screen audio with the FairPlay key (AES-CBC), so no shk is sent.
     let audio_request = |plan: &Plan, layout: Layout| {
-        let stream =
-            mirror_setup::screen_audio_stream(audio_id, audio_latency, Some(&audio_key), control_port, layout);
+        let shk = (!plan.security.is_legacy()).then_some(&audio_key);
+        let stream = mirror_setup::screen_audio_stream(audio_id, audio_latency, shk, control_port, layout);
         if session_first {
             mirror_setup::streams_only(stream)
         } else {
-            mirror_setup::streams_with_session(&plan.setup, stream, None)
+            mirror_setup::streams_with_session(&plan.setup, stream, plan.security.fairplay_root())
         }
     };
     let mut response = setup_request(conn, &plan.audio_uri, audio_request(&plan, layout)).await?;
@@ -346,12 +387,15 @@ async fn run(mut plan: Plan<'_>, audio_id: u64, conn: &mut RtspConn, accepted: &
     tracing::debug!(?audio_ports, "puertos de audio del receptor");
 
     tracing::info!("SETUP del vídeo…");
-    let (shk_source, shiv_source) = control_keys_from(&plan.secret)?;
+    let stream_keys = match &plan.security {
+        Security::Modern { secret } => Some(control_keys_from(secret)?),
+        Security::Legacy { .. } => None,
+    };
     let video_uri = format!("rtsp://{}:{}/{video_id}", peer.ip(), peer.port());
     let video_dict = mirror_setup::streams_only(mirror_setup::video_stream(
         video_id,
         VIDEO_LATENCY.as_millis() as u64,
-        Some((&shk_source[..16], &shiv_source[..16])),
+        stream_keys.as_ref().map(|(shk, shiv)| (&shk[..16], &shiv[..16])),
     ));
     let response = setup_request(conn, &video_uri, video_dict).await?;
     ensure_ok("SETUP del vídeo", &response)?;
@@ -391,9 +435,16 @@ async fn run(mut plan: Plan<'_>, audio_id: u64, conn: &mut RtspConn, accepted: &
         }
     }
 
-    let data_key = data_stream_key(&plan.secret, video_id, true)?;
+    // Legacy: AES-128-CTR keyed from the (pair-verify-mixed) FairPlay key and the stream ID,
+    // the same "AirPlayStreamKey<id>" / "AirPlayStreamIV<id>" derivation UxPlay decrypts with.
+    let protection = match &plan.security {
+        Security::Modern { secret } => FrameProtection::ChaCha(FrameCipher::new(&data_stream_key(secret, video_id, true)?)),
+        Security::Legacy { audio_key, .. } => {
+            FrameProtection::AesCtr(MirrorEncryptor::new(&mirror_key_from_audio_key(audio_key, video_id)))
+        }
+    };
     let (reader, writer) = stream.into_split();
-    let sender = DataSender::new(writer, Some(FrameCipher::new(&data_key)), VIDEO_LATENCY);
+    let sender = DataSender::with_protection(writer, Some(protection), VIDEO_LATENCY);
 
     let audio = match (pending, silence, audio_ports) {
         (Some(pending), Some(silence), Some(ports)) => Some(AudioLaunch {
@@ -426,6 +477,13 @@ async fn run(mut plan: Plan<'_>, audio_id: u64, conn: &mut RtspConn, accepted: &
     Ok(Built { pipeline, timing: progress.timing, events: progress.events })
 }
 
+fn audio_protector(security: &Security, key: &[u8; 32]) -> Result<Box<dyn Protector>> {
+    Ok(match security {
+        Security::Modern { .. } => Box::new(ChaChaProtection::new(key, false)?),
+        Security::Legacy { audio_key, eiv, .. } => Box::new(AesCbcProtection::new(*audio_key, *eiv)),
+    })
+}
+
 // RUSTPLAY_TX_AUDIO_LATENCY_MS overrides the playout lead of the mirrored audio.
 pub fn audio_latency_samples(requested_ms: Option<&str>) -> u32 {
     requested_ms
@@ -451,7 +509,7 @@ fn audio_params(
         data_peer: SocketAddr::new(ip, ports.data),
         control_peer: SocketAddr::new(ip, ports.control),
         latency_samples,
-        builder: PacketBuilder::new(1, rand::random::<u32>(), 0, Box::new(ChaChaProtection::new(key, false)?)),
+        builder: PacketBuilder::new(1, rand::random::<u32>(), 0, audio_protector(&plan.security, key)?),
         silence,
         redundancy: true,
         sync_clock: SyncClock::Boot,

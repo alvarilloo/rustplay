@@ -57,6 +57,24 @@ pub fn mirror_key_from_audio_key(audio_key: &[u8; 16], stream_connection_id: u64
     }
 }
 
+// Sender side of the legacy (FairPlay) mirror stream: AES-128-CTR over the payload of every video
+// packet, one continuous keystream for the whole connection (headers and codec packets stay clear).
+pub struct MirrorEncryptor {
+    inner: ctr::Ctr128BE<Aes128>,
+}
+
+impl MirrorEncryptor {
+    pub fn new(key: &AesCtrKey) -> Self {
+        Self {
+            inner: ctr::Ctr128BE::<Aes128>::new(&key.key.into(), &key.iv.into()),
+        }
+    }
+
+    pub fn encrypt_in_place(&mut self, data: &mut [u8]) {
+        self.inner.apply_keystream(data);
+    }
+}
+
 pub fn mirror_key_legacy(
     aes_key: &[u8; 16],
     ecdh_secret: &[u8; 32],
