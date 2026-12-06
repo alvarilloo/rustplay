@@ -294,6 +294,17 @@ struct WindowEntry {
     icon: Option<ID2D1Bitmap1>,
 }
 
+// The address shown in the device list: IPv4 when the device has one.
+fn display_address(device: &rustplay_core::mdns::DiscoveredDevice) -> String {
+    device
+        .addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(device.addrs.first())
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
 struct DeviceEntry {
     device: DiscoveredDevice,
     key: String,
@@ -906,13 +917,7 @@ impl App {
                     .filter(|d| own.is_empty() || hex_id(&device_key(d)) != own)
                     .map(|device| {
                         let model = device.txt.get("model").cloned().unwrap_or_default();
-                        let address = device
-                            .addrs
-                            .iter()
-                            .find(|a| a.is_ipv4())
-                            .or(device.addrs.first())
-                            .map(ToString::to_string)
-                            .unwrap_or_default();
+                        let address = display_address(&device);
                         DeviceEntry {
                             key: device_key(&device),
                             name: device.display_name().to_owned(),
@@ -932,6 +937,13 @@ impl App {
                 self.discovering = false;
                 self.searched = true;
                 self.show(t("error.discovery"), message);
+            }
+            Event::DeviceRefreshed(device) => {
+                let key = device_key(&device);
+                if let Some(entry) = self.devices.iter_mut().find(|e| e.key == key) {
+                    entry.address = display_address(&device);
+                    entry.device = *device;
+                }
             }
             Event::Connecting { key } => self.mirror = Mirror::Connecting { key },
             Event::Reconnecting { key, attempt } => {

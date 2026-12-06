@@ -60,6 +60,8 @@ pub enum Event {
     PinRequired { name: String },
     Mirroring { key: String, width: u32, height: u32, encoder: Option<String> },
     MirrorEnded { key: String, error: Option<String> },
+    // The receiver now announces another address or port (it restarted); the list entry is updated.
+    DeviceRefreshed(Box<DiscoveredDevice>),
     Receiver(RxEvent),
     ReceiverStopped { error: Option<String> },
 }
@@ -297,8 +299,35 @@ where
     }
 }
 
+// A connection failed: the receiver may have restarted on another port or address (UxPlay picks
+// random ports on every start unless told otherwise). Look it up again and return what it announces
+// now, or None when it is gone or unchanged.
+async fn rediscover(device: &DiscoveredDevice, sink: &Sink) -> Option<DiscoveredDevice> {
+    let key = device_key(device);
+    let found = match rustplay_tx::discover(Duration::from_secs(3)).await {
+        Ok(devices) => devices.into_iter().find(|d| device_key(d) == key)?,
+        Err(e) => {
+            tracing::debug!("no se pudo volver a buscar «{}»: {e}", device.display_name());
+            return None;
+        }
+    };
+    if found.port == device.port && found.addrs == device.addrs {
+        return None;
+    }
+    tracing::info!(
+        "«{}» se anuncia ahora en {:?} puerto {} (antes {:?} puerto {})",
+        found.display_name(),
+        found.addrs,
+        found.port,
+        device.addrs,
+        device.port
+    );
+    sink.emit(Event::DeviceRefreshed(Box::new(found.clone())));
+    Some(found)
+}
+
 async fn mirror_task(
-    device: DiscoveredDevice,
+    mut device: DiscoveredDevice,
     options: MirrorOptions,
     reconnect: bool,
     mut stop: oneshot::Receiver<()>,
@@ -315,31 +344,51 @@ async fn mirror_task(
         reconnect
     );
     sink.emit(Event::Connecting { key: key.clone() });
-    let ask = {
+    let make_ask = {
         let sink = sink.clone();
         let name = name.clone();
         move || {
-            let (reply, answer) = oneshot::channel();
-            if let Ok(mut slot) = pin.lock() {
-                *slot = Some(reply);
-            }
-            tracing::info!("«{name}» pide un PIN de emparejamiento");
-            sink.emit(Event::PinRequired { name });
-            async move {
-                match answer.await {
-                    Ok(Some(pin)) if !pin.trim().is_empty() => Ok(pin.trim().to_owned()),
-                    _ => Err(Error::Pairing(String::from("se canceló el emparejamiento"))),
+            let (sink, name, pin) = (sink.clone(), name.clone(), Arc::clone(&pin));
+            move || {
+                let (reply, answer) = oneshot::channel();
+                if let Ok(mut slot) = pin.lock() {
+                    *slot = Some(reply);
+                }
+                tracing::info!("«{name}» pide un PIN de emparejamiento");
+                sink.emit(Event::PinRequired { name });
+                async move {
+                    match answer.await {
+                        Ok(Some(pin)) if !pin.trim().is_empty() => Ok(pin.trim().to_owned()),
+                        _ => Err(Error::Pairing(String::from("se canceló el emparejamiento"))),
+                    }
                 }
             }
         }
     };
-    let started = tokio::select! {
-        result = open_stream(&device, options, ask) => result,
+    // A failed first attempt (other than pairing) looks the receiver up again and retries once with
+    // the address and port it announces now.
+    let (started, fresh) = tokio::select! {
+        result = async {
+            match open_stream(&device, options, make_ask()).await {
+                Err(e) if !matches!(e, Error::Pairing(_)) => match rediscover(&device, &sink).await {
+                    Some(fresh) => {
+                        tracing::info!("reintentando con «{name}» en su nueva dirección");
+                        let retried = open_stream(&fresh, options, make_ask()).await;
+                        (retried, Some(fresh))
+                    }
+                    None => (Err(e), None),
+                },
+                other => (other, None),
+            }
+        } => result,
         _ = &mut stop => {
             sink.emit(Event::MirrorEnded { key, error: None });
             return;
         }
     };
+    if let Some(fresh) = fresh {
+        device = fresh;
+    }
     let (mut session, mut stream) = match started {
         Ok(started) => started,
         Err(e) => {
@@ -407,7 +456,19 @@ async fn mirror_task(
                     sink.emit(Event::MirrorEnded { key, error: Some(describe(&e)) });
                     return;
                 }
-                Err(e) => tracing::warn!("no se pudo reconectar con «{name}»: {e}"),
+                Err(e) => {
+                    tracing::warn!("no se pudo reconectar con «{name}»: {e}");
+                    let fresh = tokio::select! {
+                        fresh = rediscover(&device, &sink) => fresh,
+                        _ = &mut stop => {
+                            sink.emit(Event::MirrorEnded { key, error: None });
+                            return;
+                        }
+                    };
+                    if let Some(fresh) = fresh {
+                        device = fresh;
+                    }
+                }
             }
         };
         (session, stream) = reopened;
