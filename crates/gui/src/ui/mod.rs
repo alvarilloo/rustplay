@@ -280,6 +280,16 @@ struct InfoBar {
     message: String,
 }
 
+fn load_monitors() -> Vec<MonitorEntry> {
+    let names = crate::monitors::friendly_names();
+    rustplay_core::media::capture::list_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| MonitorEntry { index: m.index, name: names.get(&m.name).cloned(), width: m.width, height: m.height })
+        .collect()
+}
+
+#[derive(Clone, PartialEq)]
 struct MonitorEntry {
     index: u32,
     name: Option<String>,
@@ -526,12 +536,7 @@ impl App {
             .unwrap_or_default();
         let settings = Settings::load();
         let first_run = !settings.onboarding_done;
-        let names = crate::monitors::friendly_names();
-        let monitors = rustplay_core::media::capture::list_monitors()
-            .unwrap_or_default()
-            .iter()
-            .map(|m| MonitorEntry { index: m.index, name: names.get(&m.name).cloned(), width: m.width, height: m.height })
-            .collect();
+        let monitors = load_monitors();
         let own_id = rustplay_core::identity::Identity::load_or_create()
             .map(|i| hex_id(&i.device_id_string()))
             .unwrap_or_default();
@@ -742,6 +747,25 @@ impl App {
         self.settings.close_to_tray || self.receiver != ReceiverState::Off
     }
 
+
+    // Called on WM_DISPLAYCHANGE: a monitor was added, removed or changed resolution. The selected
+    // monitor is kept by name when its position in the list moved.
+    pub fn refresh_monitors(&mut self) {
+        let monitors = load_monitors();
+        if monitors == self.monitors {
+            return;
+        }
+        let selected = self.monitors.get(self.settings.monitor as usize).and_then(|m| m.name.clone());
+        let index = selected
+            .and_then(|name| monitors.iter().position(|m| m.name.as_deref() == Some(name.as_str())))
+            .unwrap_or_else(|| (self.settings.monitor as usize).min(monitors.len().saturating_sub(1)));
+        tracing::info!("monitores actualizados: {} (seleccionado {index})", monitors.len());
+        self.monitors = monitors;
+        if index as u32 != self.settings.monitor {
+            self.settings.monitor = index as u32;
+            self.settings.save();
+        }
+    }
 
     pub fn refresh_theme(&mut self) {
         self.theme = Theme::resolve(self.settings.theme, self.settings.accent == 0);

@@ -684,6 +684,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             window.redraw(hwnd);
             LRESULT(0)
         }
+        // A monitor was connected, disconnected or changed resolution.
+        WM_DISPLAYCHANGE => {
+            if let Ok(mut app) = window.app.try_borrow_mut() {
+                app.refresh_monitors();
+            }
+            window.redraw(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
             if let Ok(mut app) = window.app.try_borrow_mut() {
                 app.refresh_theme();
