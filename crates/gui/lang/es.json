@@ -335,6 +335,8 @@
   "settings.appearance": "Apariencia",
   "settings.auto_discover": "Buscar dispositivos automáticamente",
   "settings.auto_discover_desc": "Actualiza la lista de la página Enviar cada 30 segundos",
+  "settings.prefer_ipv4": "Preferir IPv4 a IPv6",
+  "settings.prefer_ipv4_desc": "Conecta por IPv4 cuando el receptor tiene una dirección IPv4. Ayuda con receptores como UxPlay que fallan con IPv6 de enlace local",
   "settings.auto_reconnect": "Reconectar automáticamente",
   "settings.auto_reconnect_desc": "Si se corta la conexión con la TV, RustPlay vuelve a conectar durante aproximadamente un minuto",
   "settings.autostart": "Iniciar con Windows",

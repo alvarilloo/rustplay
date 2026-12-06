@@ -743,6 +743,9 @@ impl App {
         y += 30.0;
         let rect = self.row(Rect::new(x, y, w, ROW_H), glyph::SEARCH, t("settings.auto_discover"), t("settings.auto_discover_desc"), 160.0, true);
         self.toggle_with_label(Id::AutoDiscover, rect.right() - 16.0, rect.y + rect.h / 2.0, self.settings.auto_discover, true);
+        y += ROW_H + GAP;
+        let rect = self.row(Rect::new(x, y, w, ROW_H), glyph::WIFI, t("settings.prefer_ipv4"), t("settings.prefer_ipv4_desc"), 160.0, true);
+        self.toggle_with_label(Id::PreferIpv4, rect.right() - 16.0, rect.y + rect.h / 2.0, self.settings.prefer_ipv4, true);
         y += ROW_H + 32.0;
 
         self.section(x, y, w, t("settings.privacy"));

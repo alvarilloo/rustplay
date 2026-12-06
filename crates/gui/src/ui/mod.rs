@@ -224,6 +224,7 @@ enum Id {
     DeviceForget(usize),
     CloseToTray,
     AutoDiscover,
+    PreferIpv4,
     OpenData,
     ResetSettings,
     RecRecord,
@@ -1631,6 +1632,11 @@ impl App {
                 self.settings.auto_discover = !self.settings.auto_discover;
                 self.settings.save();
             }
+            Id::PreferIpv4 => {
+                self.settings.prefer_ipv4 = !self.settings.prefer_ipv4;
+                rustplay_tx::set_prefer_ipv4(self.settings.prefer_ipv4);
+                self.settings.save();
+            }
             Id::OpenData => logs::open_folder(),
             Id::RecRecord if self.mirroring => self.send(Command::Capture(CaptureAction::ToggleRecording)),
             Id::RecShot if self.mirroring => self.send(Command::Capture(CaptureAction::Screenshot)),
@@ -1786,6 +1792,8 @@ impl App {
             ..Settings::default()
         };
         self.settings.save();
+        crate::privacy::set_hide_ips(self.settings.hide_ips);
+        rustplay_tx::set_prefer_ipv4(self.settings.prefer_ipv4);
         self.refresh_theme();
         crate::i18n::apply(self.settings.language);
         self.toast(t("settings.reset_done"));

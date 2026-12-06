@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rustplay_core::identity::{Identity, PairingRecord, PairingStore};
 use rustplay_core::mdns::DiscoveredDevice;
@@ -61,6 +63,66 @@ pub fn pick_address(device: &DiscoveredDevice) -> Result<IpAddr> {
         .ok_or_else(|| Error::protocol("el dispositivo no ha publicado ninguna dirección IP"))
 }
 
+const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+static PREFER_IPV4: AtomicBool = AtomicBool::new(true);
+
+// With the option on (the default) an IPv4 address is used whenever the receiver has one, looking
+// it up by host name if discovery only reported IPv6. Off, the first discovered address is used.
+pub fn set_prefer_ipv4(prefer: bool) {
+    PREFER_IPV4.store(prefer, Ordering::Release);
+}
+
+pub fn prefer_ipv4() -> bool {
+    PREFER_IPV4.load(Ordering::Acquire)
+}
+
+// Discovery on Windows can return only a link-local IPv6 address for a receiver even when it has an
+// IPv4 one. Some receivers (UxPlay) never sync their NTP timing over link-local IPv6 and then drop
+// every mirrored frame, so without an IPv4 address the host name is resolved for one.
+pub async fn resolve_address(device: &DiscoveredDevice) -> Result<IpAddr> {
+    if !prefer_ipv4() {
+        return device
+            .addrs
+            .first()
+            .copied()
+            .ok_or_else(|| Error::protocol("el dispositivo no ha publicado ninguna dirección IP"));
+    }
+    let picked = pick_address(device)?;
+    if picked.is_ipv4() || device.host.is_empty() {
+        return Ok(picked);
+    }
+    match lookup_ipv4(&device.host, device.port).await {
+        Some(v4) => {
+            tracing::info!("«{}» solo publicó {picked}; se usa su dirección IPv4 {v4}", device.host);
+            Ok(v4)
+        }
+        None => Ok(picked),
+    }
+}
+
+// The IPv4 address the system resolver gives for a receiver's host name (`name.local`), if any.
+pub(crate) async fn lookup_ipv4(host: &str, port: u16) -> Option<IpAddr> {
+    match tokio::time::timeout(HOST_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+        Ok(Ok(addrs)) => {
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            let v4 = addrs.iter().map(SocketAddr::ip).find(IpAddr::is_ipv4);
+            if v4.is_none() {
+                tracing::debug!(?addrs, "«{host}» no tiene dirección IPv4");
+            }
+            v4
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("no se pudo resolver «{host}»: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("la resolución de «{host}» tardó demasiado");
+            None
+        }
+    }
+}
+
 pub fn device_key(device: &DiscoveredDevice, info: &ReceiverInfo) -> String {
     let raw = device
         .device_id()
@@ -95,7 +157,7 @@ impl Session {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<String>>,
     {
-        let peer = SocketAddr::new(pick_address(device)?, device.port);
+        let peer = SocketAddr::new(resolve_address(device).await?, device.port);
         Self::connect_to(peer, device, store, pin, None).await
     }
 
@@ -691,6 +753,27 @@ mod tests {
 
     type Entry = (String, Vec<(String, String)>, Vec<u8>);
     type Log = Arc<StdMutex<Vec<Entry>>>;
+
+    fn device_with(host: &str, addrs: Vec<IpAddr>) -> DiscoveredDevice {
+        DiscoveredDevice {
+            instance: "uxplay".into(),
+            service_type: "_airplay._tcp".into(),
+            host: host.into(),
+            addrs,
+            port: 7000,
+            txt: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_only_discovery_falls_back_to_the_hosts_ipv4_address() {
+        let v6_only = device_with("localhost", vec!["::1".parse().unwrap()]);
+        assert_eq!(resolve_address(&v6_only).await.unwrap(), IpAddr::from([127, 0, 0, 1]));
+        let has_v4 = device_with("localhost", vec!["::1".parse().unwrap(), "192.0.2.7".parse().unwrap()]);
+        assert_eq!(resolve_address(&has_v4).await.unwrap(), IpAddr::from([192, 0, 2, 7]));
+        let unresolvable = device_with("does-not-exist.invalid", vec!["fe80::1".parse().unwrap()]);
+        assert_eq!(resolve_address(&unresolvable).await.unwrap(), "fe80::1".parse::<IpAddr>().unwrap());
+    }
 
     fn bplist(entries: Vec<(&str, Value)>) -> Vec<u8> {
         let mut d = Dictionary::new();

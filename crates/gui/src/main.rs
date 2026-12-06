@@ -88,7 +88,11 @@ fn main() {
         }
     }
     }
-    privacy::set_hide_ips(settings::Settings::load().hide_ips);
+    {
+        let loaded = settings::Settings::load();
+        privacy::set_hide_ips(loaded.hide_ips);
+        rustplay_tx::set_prefer_ipv4(loaded.prefer_ipv4);
+    }
     // The preview must not truncate the log of a RustPlay that is already running.
     match &preview_dir {
         None => init_logging(None),

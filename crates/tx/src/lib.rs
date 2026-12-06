@@ -15,6 +15,7 @@ pub mod video;
 pub mod video_thread;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -47,6 +48,24 @@ pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
             .cmp(&b.display_name().to_lowercase())
             .then_with(|| a.instance.cmp(&b.instance))
     });
+    // Receivers that only reported IPv6 get their IPv4 address too, so the list shows the address
+    // the connection will use (see `session::resolve_address`).
+    if session::prefer_ipv4() {
+        let lookups: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.host.is_empty() && !d.addrs.iter().any(IpAddr::is_ipv4))
+            .map(|(i, d)| {
+                let (host, port) = (d.host.clone(), d.port);
+                (i, tokio::spawn(async move { session::lookup_ipv4(&host, port).await }))
+            })
+            .collect();
+        for (i, lookup) in lookups {
+            if let Ok(Some(v4)) = lookup.await {
+                devices[i].addrs.insert(0, v4);
+            }
+        }
+    }
     Ok(devices)
 }
 
@@ -124,4 +143,4 @@ impl Default for MirrorOptions {
     }
 }
 
-pub use session::{Session, StreamHandle};
+pub use session::{Session, StreamHandle, prefer_ipv4, set_prefer_ipv4};

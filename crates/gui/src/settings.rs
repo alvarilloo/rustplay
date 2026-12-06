@@ -125,6 +125,8 @@ pub struct Settings {
     pub language: usize,
     pub close_to_tray: bool,
     pub auto_discover: bool,
+    // Connect to a receiver over IPv4 when it has an IPv4 address (looked up if only IPv6 was found).
+    pub prefer_ipv4: bool,
     pub developer_logs: bool,
     pub hide_ips: bool,
     pub notifications: bool,
@@ -196,6 +198,7 @@ impl Default for Settings {
             language: 0,
             close_to_tray: false,
             auto_discover: true,
+            prefer_ipv4: true,
             developer_logs: false,
             hide_ips: false,
             notifications: true,
@@ -362,6 +365,7 @@ impl Settings {
         s.language = index("language", LANGUAGE_KEYS.len()).unwrap_or(s.language);
         s.close_to_tray = flag("closeToTray").unwrap_or(s.close_to_tray);
         s.auto_discover = flag("autoDiscover").unwrap_or(s.auto_discover);
+        s.prefer_ipv4 = flag("preferIpv4").unwrap_or(s.prefer_ipv4);
         s.developer_logs = flag("developerLogs").unwrap_or(s.developer_logs);
         s.hide_ips = flag("hideIps").unwrap_or(s.hide_ips);
         s.notifications = flag("notifications").unwrap_or(s.notifications);
@@ -435,6 +439,7 @@ impl Settings {
             ("receiverAppPhotos", self.receiver_app_photos),
             ("closeToTray", self.close_to_tray),
             ("autoDiscover", self.auto_discover),
+            ("preferIpv4", self.prefer_ipv4),
             ("developerLogs", self.developer_logs),
             ("hideIps", self.hide_ips),
             ("notifications", self.notifications),
