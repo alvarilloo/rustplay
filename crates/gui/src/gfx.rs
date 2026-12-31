@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_GRADIENT_STOP, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -31,7 +31,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteInMemoryFontFileLoader, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -46,7 +47,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{Interface, PCWSTR, Result, w};
+use windows::core::{Interface, IUnknown, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -167,10 +168,10 @@ impl Font {
         Font::Quote,
     ];
 
-    fn spec(self) -> (PCWSTR, f32, DWRITE_FONT_WEIGHT) {
+    fn spec(self, bundled_icons: bool) -> (PCWSTR, f32, DWRITE_FONT_WEIGHT) {
         let text = w!("Segoe UI Variable Text");
         let display = w!("Segoe UI Variable Display");
-        let icons = w!("Segoe Fluent Icons");
+        let icons = if bundled_icons { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
         match self {
             Font::Caption => (w!("Segoe UI Variable Small"), 12.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Body => (text, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
@@ -211,6 +212,58 @@ impl Align {
 struct Formats {
     single: HashMap<Font, IDWriteTextFormat>,
     wrapped: HashMap<Font, IDWriteTextFormat>,
+    _icon_font: Option<IconFont>,
+}
+
+pub(crate) struct IconFont {
+    collection: IDWriteFontCollection,
+    _registration: FontLoaderRegistration,
+}
+
+impl IconFont {
+    pub(crate) fn new(factory: &IDWriteFactory) -> Result<Self> {
+        let factory5: IDWriteFactory5 = factory.cast()?;
+        let factory3: IDWriteFactory3 = factory.cast()?;
+        let loader = unsafe { factory5.CreateInMemoryFontFileLoader()? };
+        unsafe {
+            factory.RegisterFontFileLoader(&loader)?;
+        }
+        let registration = FontLoaderRegistration { factory: factory.clone(), loader };
+        let data = include_bytes!("../assets/Segoe Fluent Icons.ttf");
+        let data_len = u32::try_from(data.len()).map_err(|_| windows::core::Error::new(E_FAIL, "Icon font is too large"))?;
+        let file = unsafe {
+            registration.loader.CreateInMemoryFontFileReference(
+                factory,
+                data.as_ptr().cast(),
+                data_len,
+                None::<&IUnknown>,
+            )?
+        };
+        let builder = unsafe { factory5.CreateFontSetBuilder()? };
+        unsafe {
+            builder.AddFontFile(&file)?;
+        }
+        let font_set = unsafe { builder.CreateFontSet()? };
+        let collection = unsafe { factory3.CreateFontCollectionFromFontSet(&font_set)? };
+        Ok(Self { collection: collection.cast()?, _registration: registration })
+    }
+
+    pub(crate) fn collection(&self) -> &IDWriteFontCollection {
+        &self.collection
+    }
+}
+
+struct FontLoaderRegistration {
+    factory: IDWriteFactory,
+    loader: IDWriteInMemoryFontFileLoader,
+}
+
+impl Drop for FontLoaderRegistration {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { self.factory.UnregisterFontFileLoader(&self.loader) } {
+            tracing::error!(%error, "No se pudo liberar el cargador de fuentes de iconos");
+        }
+    }
 }
 
 pub struct Gfx {
@@ -704,15 +757,28 @@ impl Gfx {
 }
 
 fn create_formats(dwrite: &IDWriteFactory) -> Result<Formats> {
+    let icon_font = match IconFont::new(dwrite) {
+        Ok(icon_font) => Some(icon_font),
+        Err(error) => {
+            tracing::warn!(%error, "No se pudo cargar la fuente de iconos; se usará la fuente del sistema");
+            None
+        }
+    };
     let mut single = HashMap::new();
     let mut wrapped = HashMap::new();
     for font in Font::ALL {
-        let (family, size, weight) = font.spec();
+        let (family, size, weight) = font.spec(icon_font.is_some());
+        let collection = if matches!(font, Font::Icon | Font::Icon20 | Font::IconSmall | Font::IconLarge | Font::IconHuge | Font::IconCaption)
+        {
+            icon_font.as_ref().map(IconFont::collection)
+        } else {
+            None
+        };
         unsafe {
             let make = || {
                 dwrite.CreateTextFormat(
                     family,
-                    None,
+                    collection,
                     weight,
                     if font == Font::Quote { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -731,5 +797,5 @@ fn create_formats(dwrite: &IDWriteFactory) -> Result<Formats> {
             wrapped.insert(font, many);
         }
     }
-    Ok(Formats { single, wrapped })
+    Ok(Formats { single, wrapped, _icon_font: icon_font })
 }

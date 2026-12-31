@@ -632,7 +632,7 @@ impl App {
             scroll: 0.0,
             scroll_max: 0.0,
             scroll_target: 0.0,
-            expanded: std::collections::HashSet::new(),
+            expanded: [Exp::RecvQuality, Exp::RecvDisplay].into_iter().collect(),
             extras: extras::Extras::new(hwnd),
             setup: None,
             welcome: None,

@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory,
-    IDWriteFactory,
+    IDWriteFactory, IDWriteFontCollection,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -26,6 +26,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, w};
 
+use crate::gfx::IconFont;
 use crate::i18n::{t, tf};
 
 pub const WM_TRAY: u32 = WM_APP + 2;
@@ -143,10 +144,11 @@ pub fn allow_dark_menus() {
     set_menu_mode(1);
 }
 
-// Renders a Segoe Fluent Icons glyph into a premultiplied 32-bit DIB for a menu item.
+// Renders a bundled Segoe Fluent Icons glyph into a premultiplied 32-bit DIB for a menu item.
 struct Glyphs {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
+    icon_font: Option<IconFont>,
     wic: IWICImagingFactory,
     size: u32,
     color: D2D1_COLOR_F,
@@ -157,9 +159,18 @@ impl Glyphs {
     fn new(size: u32, dark: bool) -> Option<Self> {
         unsafe {
             let v = if dark { 1.0 } else { 0.0 };
+            let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let icon_font = match IconFont::new(&dwrite) {
+                Ok(icon_font) => Some(icon_font),
+                Err(error) => {
+                    tracing::warn!(%error, "No se pudo cargar la fuente de iconos del menú");
+                    None
+                }
+            };
             Some(Self {
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?,
-                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?,
+                dwrite,
+                icon_font,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?,
                 size,
                 color: D2D1_COLOR_F { r: v, g: v, b: v, a: 1.0 },
@@ -178,11 +189,13 @@ impl Glyphs {
             };
             let target = self.d2d.CreateWicBitmapRenderTarget(&wic_bitmap, &props).ok()?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let family = if self.icon_font.is_some() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+            let collection: Option<&IDWriteFontCollection> = self.icon_font.as_ref().map(IconFont::collection);
             let format = self
                 .dwrite
                 .CreateTextFormat(
-                    w!("Segoe Fluent Icons"),
-                    None,
+                    family,
+                    collection,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
